@@ -80,24 +80,33 @@ backward:  dZ2 = (P - one_hot(y)) / B
 - Row-major `float` matrices with an explicit leading dimension (`lda`, `ldb`, `ldc`), so a block of a larger matrix can be passed without copying.
 - `mat_mul` computes `C += A . B` and `mat_mul_set` computes `C = A . B`. Both go through one function with a flag that clears C first.
 - Used by the forward pass (`X . W + b`) and by backprop (products with transposed matrices).
-- Cache blocking: C is cut into blocks of `MC x NC` and k into steps of `KC`. A block of A is 60x64 floats (15 KiB) and a block of B is 64x256 floats (64 KiB).
+- Cache blocking: k is walked in steps of `KC` and n in steps of `NC`, which gives a block of B of 256x2048 floats (2 MiB). A is cut into blocks of `MC x KC`, 72x256 floats (72 KiB).
+- Packing: `pack_B_Kx16` copies a block of B into panels of `NR` columns and `pack_A_6xK` copies a block of A into panels of `MR` rows, both padded with zeros, so the micro-kernels read them sequentially.
 
 ```
-parallel for (i0 in 0..m step MC, j0 in 0..n step NC)
+for (j0 in 0..n step NC)
   for (p0 in 0..k step KC)
-    C[i0.., j0..] += A[i0.., p0..] . B[p0.., j0..]      // mat_mul_small
+    parallel: pack B[p0.., j0..] into Bp                 // shared
+    barrier
+    parallel for (i0 in 0..m step MC)
+      pack A[i0.., p0..] into Ap                         // one per thread
+      C[i0.., j0..] += Ap . Bp                           // mat_mul_small
+    barrier
 ```
 
 | Constant | Value | Why                                               |
 |----------|------:|---------------------------------------------------|
-| MC       |    60 | a multiple of the 6 rows of the micro-kernels     |
-| NC       |   256 | a multiple of the 16 columns of the micro-kernels |
-| KC       |    64 | depth of one pass over a block                    |
+| MR       |     6 | rows of the micro-kernels                         |
+| NR       |    16 | columns of the widest micro-kernels               |
+| MC       |    72 | rows of a block of A, a multiple of MR            |
+| NC       |  2048 | columns of a block of B, a multiple of NR         |
+| KC       |   256 | depth of one pass over a block                    |
 
-- Micro-kernels: AVX2 and FMA. `kernel_6x16` keeps a 6x16 tile of C in 12 YMM registers. For each step of k it loads two vectors of 8 floats from B, broadcasts 6 values of A and does 12 FMAs. `kernel_6x8` is the same with 8 columns, and `kernel_1x8` does one row at a time.
-- `mat_mul_small` runs the kernels over one block: 6 rows at a time, 16 columns at a time, then 8, then scalar code for the last columns. The rows left over (m % 6) are handled one row at a time.
-- Task-free parallelism with OpenMP: the loops over the blocks of C are an OpenMP `parallel for` with `collapse(2)` and dynamic scheduling. A thread owns whole blocks of C and walks k in order inside them, so two threads never write the same element and no synchronization is needed. Every element is summed in the same order whatever the thread count, so the result does not depend on it.
-- The loop is only parallel when `m * n * k` is above 128 * 128 * 128. Below that, which includes everything the gates do, it runs on the calling thread. `mat_mul_set` also clears C in parallel, when C has more than 128 * 128 elements.
+- Micro-kernels: AVX2 and FMA. `kernel_6x16_packed` keeps a 6x16 tile of C in 12 YMM registers. For each step of k it loads two vectors of 8 floats from the packed B, broadcasts 6 values of the packed A and does 12 FMAs. `kernel_6x8_packed` is the same with 8 columns, and `kernel_1x16_packed` and `kernel_1x8_packed` do one row at a time.
+- `mat_mul_small` runs the kernels over one block of A and one block of B: 6 rows at a time, 16 columns at a time, then 8, then scalar code for the last columns. The rows left over (m % 6) are handled one row at a time, with the same column steps.
+- Task-free parallelism with OpenMP: one parallel region per call. The threads pack the shared block of B together (static schedule), then split the blocks of A (dynamic schedule), each writing its own rows of C. A barrier after each step keeps B complete before it is read and the steps of k in order, so two threads never write the same element at once. Every element is summed in the same order whatever the thread count, so the result does not depend on it. Since the work is split over blocks of `MC` rows, a product with m up to 72 is multiplied by a single thread.
+- The region only uses more than one thread when `m * n * k` is above 128 * 128 * 128. Below that, which includes everything the gates do, it runs on the calling thread. `mat_mul_set` also clears C in parallel, when C has more than 128 * 128 elements.
+- The packing buffers are 32-byte aligned and allocated on every call: one for B, and one for A per thread.
 - Replaces an earlier recursive divide-and-conquer version with OpenMP tasks.
 
 ## Testing
@@ -108,7 +117,7 @@ parallel for (i0 in 0..m step MC, j0 in 0..n step NC)
 - Activations and networks: not covered by the test suite yet. The gates program prints each output next to its target, and the result is read by hand.
 
 ## Benchmarks
-- A simple benchmark (`bench/benchmark.c`) times one `mat_mul` of two 4096x4096 matrices. The size is a constant in the file and the thread count is set through `OMP_NUM_THREADS` (6 in `make bench`).
+- A simple benchmark (`bench/benchmark.c`) multiplies two square matrices (4096x4096 by default) 10 times, times each `mat_mul` call with `omp_get_wtime`, and reports the best and the average with their GFLOP/s. The size and the number of runs are constants in the file and the thread count is set through `OMP_NUM_THREADS` (6 in `make bench`).
 - Results are the times on my machine, with the CPU model and thread count written next to them.
 - No comparison with other matrix libraries.
 - Also used to pick the block sizes.

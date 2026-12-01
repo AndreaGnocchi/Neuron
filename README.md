@@ -56,7 +56,7 @@ The project has three layers: a matrix multiplication, the activation functions,
 
 | Part        | File                                                  | What it does                                                                   |
 |-------------|-------------------------------------------------------|--------------------------------------------------------------------------------|
-| Matmul      | [src/mat.c](src/mat.c)                                | `C += A . B` and `C = A . B` with cache blocking, AVX2/FMA kernels and OpenMP  |
+| Matmul      | [src/mat.c](src/mat.c)                                | `C += A . B` and `C = A . B` with cache blocking, packing, AVX2/FMA kernels and OpenMP |
 | Activations | [src/activation.c](src/activation.c)                  | Sigmoid, softmax and ReLU, and the derivatives of sigmoid, tanh and ReLU       |
 | RNG         | [src/rng.c](src/rng.c)                                | Random numbers for weight initialization and shuffling                         |
 | Gates       | [src/neurons/gates](src/neurons/gates)                | `linear.c` and `hidden.c` train the one-neuron and the two-layer network, `gates.c` holds the six truth tables and `neuron_gates.c` runs them all |
@@ -78,7 +78,7 @@ The project has three layers: a matrix multiplication, the activation functions,
 
 The derivatives are computed from the stored output, so backpropagation never recomputes the exponentials. Softmax subtracts the row maximum before the exponentials so they cannot overflow. The activations are plain functions that each network calls directly (the tanh output of XOR and XNOR is `tanhf` from libm), there is no layer or activation interface.
 
-**Matrix multiplication.** Row-major `float` matrices with an explicit leading dimension, so a block of a larger matrix can be passed without copying. C is cut into blocks of 60x256 and k into steps of 64, so a block of A (15 KiB) and a block of B (64 KiB) stay in cache. The micro-kernel `kernel_6x16` keeps a 6x16 tile of C in 12 YMM registers and does 12 FMAs per step of k. `kernel_6x8` is the same with 8 columns, `kernel_1x8` handles the rows left over, and the last columns use scalar code. The loops over the blocks of C are an OpenMP `parallel for`, and a thread owns whole blocks of C and walks k in order, so no synchronization is needed and the result is the same for any thread count. Below `128 * 128 * 128` multiply-adds it runs on the calling thread, which includes everything the gates do. The products with a transpose write the transpose into a workspace buffer and call the same `mat_mul`, so there is a single multiplication routine. The full reasoning is in [docs/DESIGN.md](docs/DESIGN.md).
+**Matrix multiplication.** Row-major `float` matrices with an explicit leading dimension, so a block of a larger matrix can be passed without copying. B is cut into blocks of up to 256x2048 (KC x NC, 2 MiB) and A into blocks of up to 72x256 (MC x KC, 72 KiB). Each block is first packed into a contiguous, zero-padded buffer, in panels of 16 columns for B and 6 rows for A, so the micro-kernels read both sequentially. The micro-kernel `kernel_6x16_packed` keeps a 6x16 tile of C in 12 YMM registers and does 12 FMAs per step of k. `kernel_6x8_packed` is the same with 8 columns, `kernel_1x16_packed` and `kernel_1x8_packed` handle the rows left over, and the last columns use scalar code. The threads share one packed block of B: they pack it together, then split the blocks of A between them with an OpenMP `for`, each with its own buffer for A. Barriers separate these steps, and the result is the same for any thread count. Below `128 * 128 * 128` multiply-adds it runs on the calling thread, which includes everything the gates do. The products with a transpose write the transpose into a workspace buffer and call the same `mat_mul`, so there is a single multiplication routine. The full reasoning is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Known limitations
 
@@ -121,6 +121,7 @@ Neuron
 │   ├── neurons
 │   │   ├── gates
 │   │   │   ├── gates.c
+│   │   │   ├── gates.h
 │   │   │   ├── hidden.c
 │   │   │   ├── linear.c
 │   │   │   ├── neuron_gates.c
@@ -179,11 +180,11 @@ The suite has 12,666 checks, all of them for the matrix multiplication (`tests/t
 # Benchmarks
 
 ```bash
-# Time the matrix multiplication across sizes and thread counts
+# Time a 4096x4096 matrix multiplication over 10 runs
 make bench
 ```
 
-`bench/benchmark.c` fills two 4096x4096 matrices with random values and multiplies them once with `mat_mul`. The size is the `MAT_SIZE` constant, and `make bench` runs it with 6 threads pinned to cores (`OMP_NUM_THREADS=6`, `OMP_PROC_BIND=close`, `OMP_PLACES=cores`, `OMP_WAIT_POLICY=ACTIVE`) under `time -p`. It is also what was used to pick the block sizes. There is no comparison with other matrix libraries.
+`bench/benchmark.c` fills two 4096x4096 matrices with random values and multiplies them 10 times with `mat_mul`, clearing C before each run. Only the call to `mat_mul` is timed, with `omp_get_wtime`. It prints the time of every run, then the best and the average with their GFLOP/s. The size and the number of runs are the `MAT_SIZE` and `RUNS` constants, and `make bench` runs it with 6 threads pinned to cores (`OMP_NUM_THREADS=6`, `OMP_PROC_BIND=close`, `OMP_PLACES=cores`, `OMP_WAIT_POLICY=ACTIVE`). It is also what was used to pick the block sizes. There is no comparison with other matrix libraries.
 
 ## Results
 
@@ -193,16 +194,19 @@ Measured on:
 |-----------|------------------------------------------|
 | CPU       | Intel Core i5-9400F, 6 cores / 6 threads |
 | RAM       | 16 GB DDR4-2666                          |
-| OS        | Arch Linux, kernel 7.3.5-arch1-1         |
+| OS        | Arch Linux, kernel 7.3.6-arch1-2         |
 | Compiler  | clang 23.1.5                             |
 
-This is a single run, so small differences are within noise.
+Each size is 10 runs in one execution of the benchmark. The 5000x5000 results come from setting `MAT_SIZE` to 5000.
 
-| Matrix size | Threads | real (s) | user (s) | sys (s) |
-|-------------|--------:|---------:|---------:|--------:|
-| 4096x4096   |       6 |     0.95 |     4.53 |    0.21 |
+| Matrix size | Threads | Result  | Time (s) | GFLOP/s |
+|-------------|--------:|---------|---------:|--------:|
+| 4096x4096   |       6 | best    |   0.2924 |   470.0 |
+| 4096x4096   |       6 | average |   0.2937 |   468.0 |
+| 5000x5000   |       6 | best    |   0.5210 |   479.8 |
+| 5000x5000   |       6 | average |   0.5260 |   475.3 |
 
-A 4096x4096 product is about 137 GFLOP (`2 * 4096^3`), so this is roughly 145 GFLOP/s. The time includes allocating and filling the matrices, so the multiplication itself is a little faster than that.
+A 4096x4096 product is about 137 GFLOP (`2 * 4096^3`) and a 5000x5000 one is 250 GFLOP. Allocating and filling the matrices is not included in the times.
 
 ---
 # License
