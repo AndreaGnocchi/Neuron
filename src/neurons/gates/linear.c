@@ -1,4 +1,5 @@
 #include "train.h"
+#include "gates.h"
 #include "../../activation.h"
 #include "../../rng.h"
 #include "../../../include/mat.h"
