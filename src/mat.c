@@ -244,13 +244,18 @@ static void mat_mul_core(int m, int n, int k,
     }
   }
 
-  size_t ap_cap = (((size_t)MC + MR - 1) / MR) * MR * KC;
-  size_t bp_cap = (((size_t)NC + NR - 1) / NR) * NR * KC;
+  size_t ap_cap = (((size_t)MC + MR - 1) / MR) * (size_t)MR * (size_t)KC;
+  size_t bp_cap = (((size_t)NC + NR - 1) / NR) * (size_t)NR * (size_t)KC;
 
-  #pragma omp parallel if ((size_t)m * (size_t)n * (size_t)k > (128u * 128u * 128u))
+  size_t ap_bytes = ((ap_cap * sizeof(float) + 31u) / 32u) * 32u;
+  size_t bp_bytes = ((bp_cap * sizeof(float) + 31u) / 32u) * 32u;
+
+  bool use_omp = ((size_t)m * (size_t)n * (size_t)k > (128u * 128u * 128u));
+
+  #pragma omp parallel if (use_omp)
   {
-    float* Ap = (float*)aligned_alloc(32, ap_cap * sizeof(float));
-    float* Bp = (float*)aligned_alloc(32, bp_cap * sizeof(float));
+    float* Ap = (float*)aligned_alloc(32, ap_bytes);
+    float* Bp = (float*)aligned_alloc(32, bp_bytes);
     assert(Ap != NULL && Bp != NULL);
 
     #pragma omp for collapse(2) schedule(dynamic, 1)
