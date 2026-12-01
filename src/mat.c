@@ -7,9 +7,9 @@
 #include <stddef.h>
 #include <immintrin.h>
 
-#define MC 60
-#define NC 256
-#define KC 64
+#define MC 72
+#define NC 2048
+#define KC 256
 #define NR 16
 #define MR 6
 
@@ -52,18 +52,18 @@ static inline void kernel_6x16_packed(int k,
   __m256 c[6][2];
   
   for (int r = 0; r < 6; r++) {
-    c[r][0] = _mm256_loadu_ps(&C[r * ldc]); // load 8 floats from C
+    c[r][0] = _mm256_loadu_ps(&C[r * ldc]);     // load 8 floats from C
     c[r][1] = _mm256_loadu_ps(&C[r * ldc + 8]); // load next 8 floats from C
   }
 
   int p = 0;
   for (; p + 3 < k; p += 4) {
     for (int u = 0; u < 4; u++) {
-      __m256 b0 = _mm256_loadu_ps(Bp); // load 8 floats from B
+      __m256 b0 = _mm256_loadu_ps(Bp);     // load 8 floats from B
       __m256 b1 = _mm256_loadu_ps(Bp + 8); // load next 8 floats from B
 
       for (int r = 0; r < 6; r++) {
-        __m256 a = _mm256_broadcast_ss(Ap + r); // copy 1 float from A into all 8
+        __m256 a = _mm256_broadcast_ss(Ap + r);    // copy 1 float from A into all 8
         c[r][0] = _mm256_fmadd_ps(a, b0, c[r][0]); // c = a * b0 + c
         c[r][1] = _mm256_fmadd_ps(a, b1, c[r][1]); // c = a * b1 + c
       }
@@ -75,10 +75,10 @@ static inline void kernel_6x16_packed(int k,
 
   // Cleanup for left k steps (k % 4 rows B/col A)
   for (; p < k; p++) {
-    __m256 b0 = _mm256_loadu_ps(Bp); // load 8 floats from B
+    __m256 b0 = _mm256_loadu_ps(Bp);     // load 8 floats from B
     __m256 b1 = _mm256_loadu_ps(Bp + 8); // load next 8 floats from B
     for (int r = 0; r < 6; r++) {
-      __m256 a = _mm256_broadcast_ss(Ap + r); // copy 1 float from A into all 8
+      __m256 a = _mm256_broadcast_ss(Ap + r);    // copy 1 float from A into all 8
       c[r][0] = _mm256_fmadd_ps(a, b0, c[r][0]); // c = a * b0 + c
       c[r][1] = _mm256_fmadd_ps(a, b1, c[r][1]); // c = a * b1 + c
     }
@@ -88,7 +88,7 @@ static inline void kernel_6x16_packed(int k,
   }
   
   for (int r = 0; r < 6; r++) {
-    _mm256_storeu_ps(&C[r * ldc], c[r][0]); // store the 8 floats back in C
+    _mm256_storeu_ps(&C[r * ldc], c[r][0]);     // store the 8 floats back in C
     _mm256_storeu_ps(&C[r * ldc + 8], c[r][1]); // store the next 8 floats back in C
   }
 }
@@ -135,7 +135,7 @@ static inline void kernel_1x16_packed(int k,
     Bp += NR;
   }
 
-  _mm256_storeu_ps(C, c0); // store the 8 floats back in C
+  _mm256_storeu_ps(C, c0);     // store the 8 floats back in C
   _mm256_storeu_ps(C + 8, c1); // store next the 8 floats back in C
 }
 
@@ -252,30 +252,47 @@ static void mat_mul_core(int m, int n, int k,
 
   bool use_omp = ((size_t)m * (size_t)n * (size_t)k > (128u * 128u * 128u));
 
+  // One Bp block shared by all threads.
+  float* Bp = (float*)aligned_alloc(32, bp_bytes);
+  assert(Bp != NULL);
+
   #pragma omp parallel if (use_omp)
   {
+    // Private Ap block per thread.
     float* Ap = (float*)aligned_alloc(32, ap_bytes);
-    float* Bp = (float*)aligned_alloc(32, bp_bytes);
-    assert(Ap != NULL && Bp != NULL);
+    assert(Ap != NULL);
 
-    #pragma omp for collapse(2) schedule(dynamic, 1)
-    for (int i0 = 0; i0 < m; i0 += MC) {
-      for (int j0 = 0; j0 < n; j0 += NC) {
-        int mb = (i0 + MC <= m) ? MC : (m - i0);
-        int nb = (j0 + NC <= n) ? NC : (n - j0);
+    for (int j0 = 0; j0 < n; j0 += NC) {
+      const int nb = (j0 + NC <= n) ? NC : (n - j0);
 
-        for (int p0 = 0; p0 < k; p0 += KC) {
-          int kb = (p0 + KC <= k) ? KC : (k - p0);
-          pack_A_6xK(mb, kb, &A[i0 * lda + p0], lda, Ap);
-          pack_B_Kx16(kb, nb, &B[p0 * ldb + j0], ldb, Bp);
-          mat_mul_small(mb, nb, kb, Ap, Bp, &C[i0 * ldc + j0], ldc);
+      for (int p0 = 0; p0 < k; p0 += KC) {
+        const int kb = (p0 + KC <= k) ? KC : (k - p0);
+
+        // All threads are packing B
+        #pragma omp for schedule(static) nowait
+        for (int jj = 0; jj < nb; jj += NR) {
+          const int cols = (jj + NR <= nb) ? NR : (nb - jj);
+          pack_B_Kx16(kb, cols, &B[(size_t)p0 * ldb + j0 + jj], ldb,
+                      Bp + (size_t)(jj / NR) * NR * kb);
         }
+        #pragma omp barrier // Wait for the work Bp to be done
+
+        // Each thread packes is own A
+        #pragma omp for schedule(dynamic, 1) nowait
+        for (int i0 = 0; i0 < m; i0 += MC) {
+          const int mb = (i0 + MC <= m) ? MC : (m - i0);
+
+          pack_A_6xK(mb, kb, &A[(size_t)i0 * lda + p0], lda, Ap);
+          mat_mul_small(mb, nb, kb, Ap, Bp, &C[(size_t)i0 * ldc + j0], ldc);
+        }
+        #pragma omp barrier // Wait for the work Bp to be done
       }
     }
 
     free(Ap);
-    free(Bp);
   }
+
+  free(Bp);
 }
 
 void mat_mul(int m, int n, int k,
