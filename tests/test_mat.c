@@ -46,9 +46,9 @@ typedef struct {
 
 static const float SENTINEL = 31337.0f;
 
-#define T_MC 60
-#define T_NC 256
-#define T_KC 64
+#define T_MC 72
+#define T_NC 2048
+#define T_KC 256
 #define T_PAR_DIM 128
 
 static void case_init(case_t* c, int m, int n, int k, int pad_a, int pad_b, int pad_c) {
@@ -288,13 +288,34 @@ static void test_kernel_tile_tails(void) {
 }
 
 static void test_block_boundaries(void) {
+  // One dimension crosses its block size at a time, so the reference stays cheap.
   const int ms[] = {T_MC - 1, T_MC, T_MC + 1, 2 * T_MC - 1, 2 * T_MC, 2 * T_MC + 1};
   const int ns[] = {T_NC - 1, T_NC, T_NC + 1};
   const int ks[] = {T_KC - 1, T_KC, T_KC + 1, 2 * T_KC, 2 * T_KC + 1};
+  const int sn[] = {1, 16, 17, 40};
+  const int sk[] = {1, 9, 40};
+  const int sm[] = {1, 7, 20};
+
   for (size_t a = 0; a < sizeof(ms) / sizeof(ms[0]); a++)
-    for (size_t b = 0; b < sizeof(ns) / sizeof(ns[0]); b++)
-      for (size_t d = 0; d < sizeof(ks) / sizeof(ks[0]); d++)
-        run_shape(ms[a], ns[b], ks[d], 0, 0, 0);
+    for (size_t b = 0; b < sizeof(sn) / sizeof(sn[0]); b++)
+      for (size_t d = 0; d < sizeof(sk) / sizeof(sk[0]); d++)
+        run_shape(ms[a], sn[b], sk[d], 0, 0, 0);
+
+  for (size_t b = 0; b < sizeof(ns) / sizeof(ns[0]); b++)
+    for (size_t a = 0; a < sizeof(sm) / sizeof(sm[0]); a++)
+      for (size_t d = 0; d < sizeof(sk) / sizeof(sk[0]); d++)
+        run_shape(sm[a], ns[b], sk[d], 0, 0, 0);
+
+  for (size_t d = 0; d < sizeof(ks) / sizeof(ks[0]); d++)
+    for (size_t a = 0; a < sizeof(sm) / sizeof(sm[0]); a++)
+      for (size_t b = 0; b < sizeof(sn) / sizeof(sn[0]); b++)
+        run_shape(sm[a], sn[b], ks[d], 0, 0, 0);
+
+  // Two block boundaries at once, including a second block of B in n.
+  run_shape(T_MC + 1, T_NC + 1, 9, 0, 0, 0);
+  run_shape(T_MC + 1, 40, T_KC + 1, 0, 0, 0);
+  run_shape(5, T_NC + 1, T_KC + 1, 0, 0, 0);
+  run_shape(2 * T_MC + 1, 2 * T_NC + 1, 3, 3, 5, 7);
 }
 
 static void test_parallel_threshold_boundaries(void) {
@@ -314,6 +335,7 @@ static void test_odd_uneven_splits(void) {
       {200, 200, 1}, {127, 129, 131}, {255, 3, 257}, {3, 255, 129}, {129, 65, 7},
       {7, 129, 65}, {193, 191, 67},
       {121, 513, 129}, {125, 271, 131}, {61, 257, 65}, {179, 519, 193},
+      {73, 300, 300}, {145, 130, 513},
   };
   for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++)
     run_shape(shapes[s][0], shapes[s][1], shapes[s][2], 0, 0, 0);
@@ -390,10 +412,13 @@ static void test_large_parallel_path(void) {
   run_shape(300, 260, 280, 4, 4, 4);
   run_shape(512, 100, 400, 0, 0, 0);
   run_shape(183, 600, 200, 1, 3, 5);
+  run_shape(150, 2100, 140, 0, 0, 0);
+  run_shape(200, 150, 520, 2, 3, 4);
+  run_shape(75, 2060, 270, 1, 2, 3);
 }
 
 static void test_thread_count_independence(void) {
-  const int m = 257, n = 300, k = 263;
+  const int m = 257, n = 2100, k = 263;
   case_t c;
   case_init(&c, m, n, k, 0, 0, 0);
   float* base = _malloc(c.c_sz);
